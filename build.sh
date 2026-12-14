@@ -76,7 +76,10 @@ meson setup "$src/build-cross" "$src" \
   -Denable_tests=false -Denable_examples=false -Denable_tools=false \
   -Dbitdepths="['8', '16']"
 ninja -C "$src/build-cross"
-DESTDIR="$stage" meson install -C "$src/build-cross" >/dev/null
+# 用 ninja install（与 Venire/Rossi 现有 build_dav1d_android.sh 及 CI 同一写法）。
+# DESTDIR 把前缀 /__dav1d_prebuilt_root__ 重定向到 stage 下。
+# 不重定向输出：CI 上若 install 失败要能看到真实报错，而不是裸 exit code。
+DESTDIR="$stage" ninja -C "$src/build-cross" install
 
 # DESTDIR 安装后真实前缀是 $stage/__dav1d_prebuilt_root__，把它摊平到 $stage。
 root="$stage/__dav1d_prebuilt_root__"
@@ -86,6 +89,8 @@ root="$stage/__dav1d_prebuilt_root__"
   exit 1
 }
 mv "$root/lib" "$root/include" "$stage/"
+# 移走 lib/include 后 root 只剩空壳，删掉避免打进 tarball。
+rmdir "$root" 2>/dev/null || true
 
 # ---- 3. .pc 改成可重定位前缀 ----
 pc="$stage/lib/pkgconfig/dav1d.pc"
@@ -101,7 +106,10 @@ printf 'INPUT(-lc)\n' > "$stage/lib/libpthread.so"
 
 # ---- 5. 架构校验（必须真是 AArch64，不能让宿主架构蒙混过关）----
 FIRST="$(find "$stage/lib" -name '*.a' -o -name '*.o' | head -1)"
-MACHINE="$("$bin/llvm-readelf" -h "$FIRST" | awk -F: '/Machine:/{gsub(/^[ \t]+/,"",$2); print $2; exit}')"
+# 先落盘再解析：awk 里用 exit + set -o pipefail 会让上游 llvm-readelf 吃 SIGPIPE，
+# 在非 0 管道退出码 + set -e 下脚本会在此静默退出（实测裸 exit 74），难以定位。
+"$bin/llvm-readelf" -h "$FIRST" > "$work/readelf.txt" 2>/dev/null
+MACHINE="$(awk -F: '/Machine:/{gsub(/^[ \t]+/,"",$2); print $2; exit}' "$work/readelf.txt")"
 case "$(printf '%s' "$MACHINE" | tr '[:upper:]' '[:lower:]')" in
   *aarch64*) ;;
   *) echo "libdav1d.a 架构是 '$MACHINE'，不是 AArch64" >&2; exit 1 ;;
@@ -110,7 +118,8 @@ esac
 # ---- 6. 打包 + 校验和 + manifest ----
 # stage 已经是 $work/stage/$TRIPLE/{lib,include}，以 $TRIPLE 为顶层打进去，
 # 下载方解压到 third_party/android_sysroot/ 就得到正确路径。
-TARBALL="dav1d-android-$ABI.tar.gz"
+# 产物名固定 dav1d-android-arm64.tar.gz，与 release.yml 和 Venire 下载端一致。
+TARBALL="dav1d-android-arm64.tar.gz"
 tar -czf "$out/$TARBALL" -C "$work/stage" "$TRIPLE"
 
 # Linux runner 用 sha256sum，macOS 本地复现用 shasum -a 256，两者兼容。
