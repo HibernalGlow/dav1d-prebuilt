@@ -1,0 +1,85 @@
+name: 构建并发布 dav1d 预编译产物
+
+# 只做 Android arm64（Venire/Rossi 的 APK 只出 arm64-v8a）。
+# 源码固定官方 dav1d tag，不改一行源码；每次发布是确定性的。
+# 产物：libdav1d.a + 头文件 + 可重定位 .pc + libpthread.so + manifest + SHA256。
+
+on:
+  workflow_dispatch:
+    inputs:
+      dav1d_tag:
+        description: '官方 dav1d tag（不填用 vars 或默认 1.5.0）'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'dav1d-*'
+
+permissions:
+  contents: write # 创建 Release、上传资产
+
+env:
+  DAV1D_TAG: ${{ inputs.dav1d_tag || vars.DAV1D_TAG || '1.5.0' }}
+  NDK_VERSION: ${{ vars.NDK_VERSION || '29.0.14206865' }}
+  API: '21'
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # 只装构建 meson 产物所需的最小工具集；NDK 用 action 装到标准路径。
+      - name: 安装构建工具
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq meson ninja-build nasm pkg-config
+
+      - name: 设置 Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: 安装 NDK ${{ env.NDK_VERSION }}
+        run: yes | sdkmanager "ndk;${{ env.NDK_VERSION }}"
+
+      - name: 校验 NDK 就位
+        run: |
+          NDK="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          test -d "$NDK/toolchains/llvm/prebuilt" \
+            || { echo "::error::NDK 工具链缺失 $NDK"; exit 1; }
+          echo "NDK=$NDK"
+
+      - name: 构建 dav1d arm64 静态库
+        run: bash build.sh
+
+      - name: 校验产物清单
+        run: |
+          set -euo pipefail
+          test -f out/manifest.json
+          MANIFEST_TAG=$(python3 -c 'import json;print(json.load(open("out/manifest.json"))["dav1d"]["tag"])')
+          [ "$MANIFEST_TAG" = "${{ env.DAV1D_TAG }}" ] \
+            || { echo "::error::manifest tag=$MANIFEST_TAG 与期望 ${{ env.DAV1D_TAG }} 不符"; exit 1; }
+          (cd out && sha256sum -c dav1d-android-arm64.tar.gz.sha256)
+          echo "✅ manifest tag=$MANIFEST_TAG 校验通过"
+
+      # Release tag 固定为 dav1d-<tag>-ndk<NDK主版本>，与下载端约定一致。
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: dav1d-${{ env.DAV1D_TAG }}-ndk${{ env.NDK_VERSION }}
+          name: dav1d ${{ env.DAV1D_TAG }} · Android arm64 · NDK ${{ env.NDK_VERSION }}
+          body: |
+            官方 dav1d `${{ env.DAV1D_TAG }}` 的 Android arm64-v8a 静态库预编译产物。
+
+            - 源码：videolan/dav1d @ tag `${{ env.DAV1D_TAG }}`（未改动源码）
+            - 许可：BSD-2-Clause
+            - 工具链：NDK `${{ env.NDK_VERSION }}` / API ${{ env.API }}
+            - 产物：`dav1d-android-arm64.tar.gz`（含 `libdav1d.a`、头文件、可重定位 `.pc`、`libpthread.so`）
+            - 校验：`dav1d-android-arm64.tar.gz.sha256`、`manifest.json`（含 dav1d commit 与 SHA256）
+
+            下载方把 tarball 解压到 `third_party/android_sysroot/` 即得
+            `aarch64-linux-android/{lib,include}`。
+          files: |
+            out/dav1d-android-arm64.tar.gz
+            out/dav1d-android-arm64.tar.gz.sha256
+            out/manifest.json
+          fail_on_unmatched_files: true
